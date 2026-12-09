@@ -1,7 +1,7 @@
 {
   "name": "pi-freehand",
   "version": "0.1.0",
-  "description": "Minimal, scaled-up FreeHand agent harness built on @earendil-works/pi-ai and @earendil-works/pi-tui",
+  "description": "FreeHand agent harness built on @earendil-works/pi-ai and @earendil-works/pi-tui",
   "type": "module",
   "private": true,
   "bin": {

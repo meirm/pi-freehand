@@ -3,7 +3,6 @@
 A minimal, scaled-up **FreeHand** agent harness built in TypeScript/Bun on top of [`@earendil-works/pi-ai`](https://www.npmjs.com/package/@earendil-works/pi-ai) and [`@earendil-works/pi-tui`](https://www.npmjs.com/package/@earendil-works/pi-tui).
 
 > **Thesis ([arXiv:2612.02442](https://arxiv.org/html/2612.02442v1)):** *Give a frontier model a shell, its own editable memory, and a meter—and let it decide everything else.*
-> Keep the **model-facing surface** ruthlessly minimal, while making the **environment boundary & human surface** daily-driver serious.
 
 ## Architecture
 
