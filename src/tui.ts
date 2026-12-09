@@ -24,7 +24,6 @@ import { resolve } from "node:path";
 import { createModelRuntime, loadGlobalConfig, resolveModel } from "./auth.ts";
 import { type BashBackend, createBashBackend, parseBackendSpec } from "./bash.ts";
 import { formatMeterLine, runTurn } from "./loop.ts";
-import { listMcpServerNames } from "./mcp.ts";
 import { Session } from "./session.ts";
 import { Snapshots } from "./snapshot.ts";
 import type { BackendSpec, SessionConfig } from "./types.ts";
@@ -555,7 +554,6 @@ export async function runTui(opts: TuiOptions): Promise<number> {
 				backend,
 				snapshots,
 				userText: fullInput,
-				mcpNames: listMcpServerNames(),
 				interactive: true,
 				signal: activeAbort.signal,
 				onEvent: (ev) => {

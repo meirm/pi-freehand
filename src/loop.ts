@@ -25,7 +25,6 @@ export interface RunTurnOptions {
 	snapshots?: Snapshots;
 	userText: string;
 	userImages?: ImageContent[];
-	mcpNames?: string[];
 	interactive: boolean;
 	onEvent?: (event: AgentEvent) => void;
 	signal?: AbortSignal;
@@ -110,7 +109,7 @@ function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
 }
 
 export async function runTurn(opts: RunTurnOptions): Promise<RunTurnResult> {
-	const { session, models, model, backend, snapshots, userText, userImages, mcpNames, interactive, onEvent, signal } = opts;
+	const { session, models, model, backend, snapshots, userText, userImages, interactive, onEvent, signal } = opts;
 	const emit = (ev: AgentEvent) => onEvent?.(ev);
 
 	session.context.setWorkdir(backend.workdir);
@@ -125,7 +124,7 @@ export async function runTurn(opts: RunTurnOptions): Promise<RunTurnResult> {
 	let messages = session.loadMessages(model);
 	const isFirstUserMessage = messages.length === 0;
 	const fullUserText = isFirstUserMessage
-		? `${buildInitialEnvironmentNote(backend.workdir, backend.label, mcpNames ?? [], discoverSkills(backend.workdir))}\n\n${userText}`
+		? `${buildInitialEnvironmentNote(backend.workdir, backend.label, discoverSkills(backend.workdir))}\n\n${userText}`
 		: userText;
 
 	const userContent =

@@ -16,7 +16,6 @@ A minimal, scaled-up **FreeHand** agent harness built in TypeScript/Bun on top o
 | `src/bash.ts` | Pluggable `BashBackend`: `local`, `seatbelt` (macOS `sandbox-exec`), `worktree`, `docker:<container>`, `ssh:<host>` |
 | `src/loop.ts` | FreeHand ReAct loop, mid-turn & pre-call `context.json` adoption, cache-aware meter (`ctx %`, `cache %`, `$`) |
 | `src/spawn.ts` | Headless `fh run` runner with `--budget-usd`, `--timeout`, `--worktree`, `--json` for recursive delegation |
-| `src/mcp.ts` | CLI-only MCP bridge (`fh mcp ...`); never bloats LLM tool schemas |
 | `src/tui.ts` | Differential `pi-tui` frontend (`/model`, `/effort`, `/diff`, `/undo`, `/context`, `/tree`, `/fork`, `/resume`, `!cmd`) |
 
 ## Quick Start

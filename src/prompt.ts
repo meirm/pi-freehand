@@ -161,7 +161,6 @@ function collectInstructionFiles(workdir: string, gitRoot: string | null): Array
 export function buildInitialEnvironmentNote(
 	workdir: string,
 	backendLabel: string,
-	mcpNames: string[],
 	skills: SkillInfo[],
 ): string {
 	const git = findGitRoot(workdir);
@@ -195,12 +194,6 @@ export function buildInitialEnvironmentNote(
 	if (skills.length > 0) {
 		const skillLines = skills.map((s) => `- ${s.name}: ${s.description} (${s.path})`);
 		parts.push(`<skills>\n${skillLines.join("\n")}\n</skills>`);
-	}
-
-	if (mcpNames.length > 0) {
-		parts.push(
-			`<mcp_servers>\nConfigured MCP servers (accessible via bash with \`fh mcp tools <name>\` and \`fh mcp call <name> <tool> '<json>'\`): ${mcpNames.join(", ")}\n</mcp_servers>`,
-		);
 	}
 
 	return parts.join("\n\n");

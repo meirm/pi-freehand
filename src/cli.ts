@@ -3,7 +3,6 @@ import type { ThinkingLevel } from "@earendil-works/pi-ai";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { createModelRuntime, loadGlobalConfig, resolveModel, runLogin, runLogout, saveGlobalConfig } from "./auth.ts";
-import { runMcpCli } from "./mcp.ts";
 import { Session } from "./session.ts";
 import { runHeadless } from "./spawn.ts";
 import { runTui } from "./tui.ts";
@@ -20,7 +19,6 @@ Usage:
   fh config [show|set <k> <v>]       View or update ~/.pi-freehand/config.json
   fh login [provider]                Authenticate a provider (OAuth or API key)
   fh logout <provider>               Remove stored credentials for a provider
-  fh mcp <list|add|remove|tools|call> Manage CLI-only MCP servers
 
 Flags:
   -p, --prompt <text>                Run headless with <text> (use "-" to read stdin)
@@ -104,11 +102,6 @@ async function main(): Promise<number> {
 	if (raw.includes("-v") || raw.includes("--version")) {
 		console.log(VERSION);
 		return 0;
-	}
-
-	const sub = raw[0];
-	if (sub === "mcp") {
-		return runMcpCli(raw.slice(1));
 	}
 
 	const flags = parseCliArgs(raw);

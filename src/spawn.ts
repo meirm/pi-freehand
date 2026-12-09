@@ -3,7 +3,6 @@ import { resolve } from "node:path";
 import { createModelRuntime, loadGlobalConfig, resolveModel } from "./auth.ts";
 import { createBashBackend, parseBackendSpec } from "./bash.ts";
 import { runTurn } from "./loop.ts";
-import { listMcpServerNames } from "./mcp.ts";
 import { Session } from "./session.ts";
 import { Snapshots } from "./snapshot.ts";
 import type { BackendSpec, SessionConfig } from "./types.ts";
@@ -105,7 +104,6 @@ export async function runHeadless(opts: HeadlessOptions): Promise<number> {
 			backend,
 			snapshots,
 			userText: opts.task,
-			mcpNames: listMcpServerNames(),
 			interactive: false,
 			signal: ac.signal,
 			onEvent: (ev) => {
