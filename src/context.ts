@@ -40,7 +40,7 @@ const ZERO_USAGE: Usage = {
 	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 };
 
-function sha256Hex(buf: Buffer | string): string {
+export function sha256Hex(buf: Buffer | string): string {
 	return createHash("sha256").update(buf).digest("hex");
 }
 
@@ -80,6 +80,7 @@ export class OpaqueStore {
 	private path: string;
 	private state: OpaqueDiskState;
 	private reverseIndex = new Map<string, string>();
+	private dirty = false;
 
 	constructor(opaquePath: string) {
 		this.path = opaquePath;
@@ -104,6 +105,7 @@ export class OpaqueStore {
 		const id = `s${this.state.nextId++}`;
 		this.state.entries[id] = entry;
 		this.reverseIndex.set(key, id);
+		this.dirty = true;
 		return id;
 	}
 
@@ -113,7 +115,11 @@ export class OpaqueStore {
 	}
 
 	recordImagePath(base64Data: string, filePath: string): void {
-		this.state.imagePaths[sha256Hex(base64Data)] = filePath;
+		const h = sha256Hex(base64Data);
+		if (this.state.imagePaths[h] !== filePath) {
+			this.state.imagePaths[h] = filePath;
+			this.dirty = true;
+		}
 	}
 
 	lookupImagePath(base64Data: string): string | undefined {
@@ -121,7 +127,9 @@ export class OpaqueStore {
 	}
 
 	save(): void {
+		if (!this.dirty && existsSync(this.path)) return;
 		writeJsonAtomic(this.path, this.state, 0o600);
+		this.dirty = false;
 	}
 }
 
@@ -151,6 +159,7 @@ export function toCanonical(messages: readonly Message[], opaque: OpaqueStore): 
 					const sig = opaque.intern({
 						kind: "thinking",
 						thinkingSignature: p.thinkingSignature,
+						thinkingTextHash: p.thinkingSignature ? sha256Hex(p.thinking) : undefined,
 						redacted: p.redacted,
 					});
 					return {
@@ -200,11 +209,17 @@ export function fromCanonical(
 	opaque: OpaqueStore,
 	workdir: string,
 	meta: ModelMeta,
+	opts: { allowEmpty?: boolean } = {},
 ): Message[] {
 	assert(Array.isArray(items), "context.json must be a JSON array of messages (or {\"items\": [...]})");
+	if (!opts.allowEmpty) {
+		assert(items.length > 0, "context.json cannot be empty; keep at least one message");
+	}
+
 	const now = Date.now();
 	const out: Message[] = [];
-	const toolCallIds = new Set<string>();
+	const seenToolCallIds = new Set<string>();
+	const pendingCallIds = new Set<string>();
 
 	const parseImagePart = (part: Record<string, unknown>): ImageContent => {
 		if (typeof part.path === "string" && part.path.trim().length > 0) {
@@ -225,11 +240,18 @@ export function fromCanonical(
 		const item = raw as Record<string, unknown>;
 		const role = item.role;
 
+		if (role !== "toolResult" && pendingCallIds.size > 0) {
+			throw new Error(
+				`message[${i}] (${String(role)}) appears after assistant toolCall(s) missing toolResult: ${[...pendingCallIds].join(", ")}`,
+			);
+		}
+
 		if (role === "user") {
 			if (typeof item.content === "string") {
+				assert(item.content.length > 0, `user message[${i}].content cannot be empty`);
 				out.push({ role: "user", content: item.content, timestamp: now });
 			} else {
-				assert(Array.isArray(item.content), `user message[${i}].content must be a string or array`);
+				assert(Array.isArray(item.content) && item.content.length > 0, `user message[${i}].content must be a non-empty string or array`);
 				const parts: Array<TextContent | ImageContent> = item.content.map((p, j) => {
 					assert(p && typeof p === "object", `user message[${i}].content[${j}] must be an object`);
 					const part = p as Record<string, unknown>;
@@ -246,51 +268,65 @@ export function fromCanonical(
 			}
 		} else if (role === "assistant") {
 			const rawParts = typeof item.content === "string" ? [{ type: "text", text: item.content }] : item.content;
-			assert(Array.isArray(rawParts), `assistant message[${i}].content must be an array or string`);
-			const parts: Array<TextContent | ThinkingContent | ToolCall> = rawParts.map((p, j) => {
+			assert(Array.isArray(rawParts) && rawParts.length > 0, `assistant message[${i}].content must be a non-empty array or string`);
+			const parts: Array<TextContent | ThinkingContent | ToolCall> = [];
+
+			for (let j = 0; j < rawParts.length; j++) {
+				const p = rawParts[j];
 				assert(p && typeof p === "object", `assistant message[${i}].content[${j}] must be an object`);
 				const part = p as Record<string, unknown>;
 				const sig = typeof part.sig === "string" ? opaque.get(part.sig) : undefined;
 
 				if (part.type === "text" || part.type === "output_text") {
 					assert(typeof part.text === "string", `assistant message[${i}].content[${j}].text must be a string`);
-					return {
+					parts.push({
 						type: "text",
 						text: part.text,
 						...(sig?.kind === "text" && sig.textSignature ? { textSignature: sig.textSignature } : {}),
-					};
-				}
-				if (part.type === "thinking") {
+					});
+				} else if (part.type === "thinking") {
 					assert(typeof part.thinking === "string", `assistant message[${i}].content[${j}].thinking must be a string`);
-					return {
+					const isRedacted = part.redacted === true || sig?.redacted === true;
+					const sigMatchesText =
+						sig?.kind === "thinking" &&
+						Boolean(sig.thinkingSignature) &&
+						(!sig.thinkingTextHash || sig.thinkingTextHash === sha256Hex(part.thinking));
+
+					if (isRedacted && !sigMatchesText) {
+						// Drop unbacked redacted block rather than sending undefined encrypted data.
+						continue;
+					}
+					parts.push({
 						type: "thinking",
 						thinking: part.thinking,
-						...(sig?.kind === "thinking" && sig.thinkingSignature
-							? { thinkingSignature: sig.thinkingSignature }
-							: {}),
-						...(part.redacted === true || sig?.redacted ? { redacted: true } : {}),
-					};
-				}
-				if (part.type === "toolCall") {
+						...(sigMatchesText ? { thinkingSignature: sig!.thinkingSignature } : {}),
+						...(isRedacted ? { redacted: true } : {}),
+					});
+				} else if (part.type === "toolCall") {
 					assert(typeof part.id === "string" && part.id.length > 0, `toolCall[${j}].id must be a non-empty string`);
+					assert(!seenToolCallIds.has(part.id), `duplicate toolCall id "${part.id}" at message[${i}]`);
 					assert(typeof part.name === "string" && part.name.length > 0, `toolCall[${j}].name must be a non-empty string`);
 					assert(
 						part.arguments && typeof part.arguments === "object" && !Array.isArray(part.arguments),
 						`toolCall[${j}].arguments must be an object`,
 					);
-					toolCallIds.add(part.id);
-					return {
+					seenToolCallIds.add(part.id);
+					pendingCallIds.add(part.id);
+					parts.push({
 						type: "toolCall",
 						id: part.id,
 						name: part.name,
 						arguments: part.arguments as JsonObject,
-						...(sig?.kind === "toolCall" && sig.thoughtSignature
-							? { thoughtSignature: sig.thoughtSignature }
-							: {}),
-					};
+						...(sig?.kind === "toolCall" && sig.thoughtSignature ? { thoughtSignature: sig.thoughtSignature } : {}),
+					});
+				} else {
+					throw new Error(`assistant message[${i}].content[${j}] has unsupported part type: ${String(part.type)}`);
 				}
-				throw new Error(`assistant message[${i}].content[${j}] has unsupported part type: ${String(part.type)}`);
-			});
+			}
+
+			if (parts.length === 0) {
+				parts.push({ type: "text", text: "" });
+			}
 
 			const msg: AssistantMessage = {
 				role: "assistant",
@@ -306,13 +342,15 @@ export function fromCanonical(
 		} else if (role === "toolResult") {
 			assert(typeof item.toolCallId === "string" && item.toolCallId.length > 0, `toolResult[${i}].toolCallId required`);
 			assert(
-				toolCallIds.has(item.toolCallId),
-				`toolResult[${i}] references missing or removed toolCallId "${item.toolCallId}"`,
+				pendingCallIds.has(item.toolCallId),
+				`toolResult[${i}] references missing, already-answered, or non-adjacent toolCallId "${item.toolCallId}"`,
 			);
+			pendingCallIds.delete(item.toolCallId);
+
 			const toolName = typeof item.toolName === "string" ? item.toolName : "bash";
 			const isError = Boolean(item.isError);
 			const rawParts = typeof item.content === "string" ? [{ type: "text", text: item.content }] : item.content;
-			assert(Array.isArray(rawParts), `toolResult[${i}].content must be an array or string`);
+			assert(Array.isArray(rawParts) && rawParts.length > 0, `toolResult[${i}].content must be a non-empty array or string`);
 			const parts: Array<TextContent | ImageContent> = rawParts.map((p, j) => {
 				assert(p && typeof p === "object", `toolResult[${i}].content[${j}] must be an object`);
 				const part = p as Record<string, unknown>;
@@ -337,6 +375,10 @@ export function fromCanonical(
 		} else {
 			throw new Error(`message[${i}] has invalid role: ${String(role)}`);
 		}
+	}
+
+	if (pendingCallIds.size > 0) {
+		throw new Error(`context.json has assistant toolCall(s) without matching toolResult: ${[...pendingCallIds].join(", ")}`);
 	}
 	return out;
 }
@@ -389,6 +431,13 @@ export interface AdoptEditResult {
 	error?: string;
 }
 
+export function unwrapContextJson(parsed: unknown): unknown {
+	if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && "items" in parsed) {
+		return (parsed as { items: unknown }).items;
+	}
+	return parsed;
+}
+
 export class ContextManager {
 	readonly contextPath: string;
 	readonly lastGoodPath: string;
@@ -408,6 +457,12 @@ export class ContextManager {
 
 	setWorkdir(workdir: string): void {
 		this.workdir = workdir;
+	}
+
+	snapshotLastGood(messages: readonly Message[]): void {
+		const canonical = toCanonical(messages, this.opaque);
+		writeJsonAtomic(this.lastGoodPath, canonical, 0o644);
+		this.opaque.save();
 	}
 
 	save(messages: readonly Message[], good = true): void {
@@ -452,19 +507,19 @@ export class ContextManager {
 		const itemsBefore = this.savedLen;
 		try {
 			const parsed = JSON.parse(raw.toString("utf-8")) as unknown;
-			const rawArray =
-				parsed && typeof parsed === "object" && !Array.isArray(parsed) && "items" in parsed
-					? (parsed as { items: unknown }).items
-					: parsed;
+			const rawArray = unwrapContextJson(parsed);
 			const adopted = fromCanonical(rawArray, this.opaque, this.workdir, {
 				api: model.api,
 				provider: model.provider,
 				model: model.id,
 			});
+			// Persist pre-edit state (including any mid-turn tail) so revert never loses completed tool results.
+			this.snapshotLastGood(messages);
 			this.opaque.save();
-			this.savedSha = sha;
-			this.editedPending = true;
 			const combined = [...adopted, ...tail];
+			this.savedSha = sha;
+			this.savedLen = combined.length;
+			this.editedPending = true;
 			return {
 				edited: true,
 				messages: combined,
@@ -491,11 +546,13 @@ export class ContextManager {
 		if (!existsSync(this.lastGoodPath)) return null;
 		const parsed = readJsonSafe<unknown>(this.lastGoodPath, null);
 		if (!Array.isArray(parsed)) return null;
-		const restored = fromCanonical(parsed, this.opaque, this.workdir, {
-			api: model.api,
-			provider: model.provider,
-			model: model.id,
-		});
+		const restored = fromCanonical(
+			parsed,
+			this.opaque,
+			this.workdir,
+			{ api: model.api, provider: model.provider, model: model.id },
+			{ allowEmpty: true },
+		);
 		this.editedPending = false;
 		this.save(restored, true);
 		return restored;

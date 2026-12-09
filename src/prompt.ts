@@ -11,27 +11,29 @@ export interface SkillInfo {
 	path: string;
 }
 
-export const BASH_TOOL: Tool = {
-	name: "bash",
-	description:
-		"Execute a bash command (bash -lc) in the session working directory. Returns combined stdout+stderr and the exit code; " +
-		"the process group is terminated after timeout_s seconds (default from config.json, 120s). " +
-		"For background jobs, start detached and redirect output: nohup CMD > LOG 2>&1 &",
-	parameters: {
-		type: "object",
-		properties: {
-			command: { type: "string", description: "Shell command to run via bash -lc" },
-			timeout_s: {
-				type: "integer",
-				description: "Optional timeout in seconds (1-86400). Choose a duration matched to the command.",
+export function createBashTool(defaultTimeoutS = 120): Tool {
+	return {
+		name: "bash",
+		description:
+			`Execute a bash command (bash -lc) in the session working directory. Returns combined stdout+stderr and the exit code; ` +
+			`the process group is terminated after timeout_s seconds (default ${defaultTimeoutS}s). ` +
+			"For background jobs, start detached and redirect output: nohup CMD > LOG 2>&1 < /dev/null &",
+		parameters: {
+			type: "object",
+			properties: {
+				command: { type: "string", description: "Shell command to run via bash -lc" },
+				timeout_s: {
+					type: "integer",
+					description: "Optional timeout in seconds (1-86400). Choose a duration matched to the command.",
+				},
 			},
+			required: ["command"],
+			additionalProperties: false,
 		},
-		required: ["command"],
-		additionalProperties: false,
-	},
-};
+	};
+}
 
-export function buildSystemPrompt(contextPath: string, interactive: boolean): string {
+export function buildSystemPrompt(contextPath: string, interactive: boolean, appendSystemPrompt?: string): string {
 	const core = [
 		"You are a coding agent. You run inside a minimal framework: one loop that sends this conversation to you, executes the tools you call, and appends their results. Nothing else is decided for you. How you approach the task, how you use your context, and so on are all yours to manage. We do not restrict how you complete the task; your goal is to complete it as efficiently and accurately as possible, giving it your best effort.",
 		"",
@@ -42,11 +44,15 @@ export function buildSystemPrompt(contextPath: string, interactive: boolean): st
 		"After each turn the framework appends one line with the turn number, the active context size, cache hit rate, tokens and cost so far, and elapsed time. When the task is done, reply without calling a tool: that reply ends the task, so say what was produced and where.",
 	].join("\n");
 
-	if (!interactive) return core;
-	return (
-		core +
-		"\n\nThis is an interactive session with a person. A reply without a tool call ends your turn and is shown to them; their next message continues the session."
-	);
+	let out = core;
+	if (interactive) {
+		out +=
+			"\n\nThis is an interactive session with a person. A reply without a tool call ends your turn and is shown to them; their next message continues the session.";
+	}
+	if (appendSystemPrompt && appendSystemPrompt.trim().length > 0) {
+		out += `\n\n${appendSystemPrompt.trim()}`;
+	}
+	return out;
 }
 
 function parseSkillFrontmatter(skillMdPath: string): { name?: string; description?: string } {
@@ -158,10 +164,15 @@ function collectInstructionFiles(workdir: string, gitRoot: string | null): Array
 	return files;
 }
 
+export interface EnvironmentNoteOptions {
+	noSkills?: boolean;
+	noContextFiles?: boolean;
+}
+
 export function buildInitialEnvironmentNote(
 	workdir: string,
 	backendLabel: string,
-	skills: SkillInfo[],
+	opts: EnvironmentNoteOptions = {},
 ): string {
 	const git = findGitRoot(workdir);
 	const lines = [
@@ -180,20 +191,25 @@ export function buildInitialEnvironmentNote(
 
 	const parts: string[] = [lines.join("\n")];
 
-	const instructions = collectInstructionFiles(workdir, git?.root ?? null);
-	if (instructions.length > 0) {
-		let budget = 32_000;
-		for (const doc of instructions) {
-			if (budget <= 0) break;
-			const body = doc.content.slice(0, budget);
-			budget -= body.length;
-			parts.push(`<instructions path="${doc.path}">\n${body}\n</instructions>`);
+	if (!opts.noContextFiles) {
+		const instructions = collectInstructionFiles(workdir, git?.root ?? null);
+		if (instructions.length > 0) {
+			let budget = 32_000;
+			for (const doc of instructions) {
+				if (budget <= 0) break;
+				const body = doc.content.slice(0, budget);
+				budget -= body.length;
+				parts.push(`<instructions path="${doc.path}">\n${body}\n</instructions>`);
+			}
 		}
 	}
 
-	if (skills.length > 0) {
-		const skillLines = skills.map((s) => `- ${s.name}: ${s.description} (${s.path})`);
-		parts.push(`<skills>\n${skillLines.join("\n")}\n</skills>`);
+	if (!opts.noSkills) {
+		const skills = discoverSkills(workdir);
+		if (skills.length > 0) {
+			const skillLines = skills.map((s) => `- ${s.name}: ${s.description} (${s.path})`);
+			parts.push(`<skills>\n${skillLines.join("\n")}\n</skills>`);
+		}
 	}
 
 	return parts.join("\n\n");

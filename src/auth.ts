@@ -11,7 +11,7 @@ import {
 } from "@earendil-works/pi-ai";
 import { registerBunOAuthFlows } from "@earendil-works/pi-ai/bun-oauth";
 import { builtinModels } from "@earendil-works/pi-ai/providers/all";
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline/promises";
@@ -56,11 +56,49 @@ export function saveGlobalConfig(cfg: GlobalConfig): void {
 
 type AuthFileMap = Record<string, Credential>;
 
+async function withDirLock<T>(targetPath: string, fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+	ensureDir(dirname(targetPath), 0o700);
+	const lockDir = `${targetPath}.lock`;
+	const deadline = Date.now() + 30_000;
+	let delayMs = 20;
+
+	while (true) {
+		signal?.throwIfAborted();
+		try {
+			mkdirSync(lockDir, { mode: 0o700 });
+			break;
+		} catch (err) {
+			const code = (err as NodeJS.ErrnoException)?.code;
+			if (code !== "EEXIST") throw err;
+			// Break stale locks older than 30s left behind by a SIGKILLed process.
+			try {
+				const st = statSync(lockDir);
+				if (Date.now() - st.mtimeMs > 30_000) {
+					rmSync(lockDir, { recursive: true, force: true });
+					continue;
+				}
+			} catch {
+				continue;
+			}
+			if (Date.now() >= deadline) {
+				throw new Error(`Timed out waiting for credential lock: ${lockDir}`);
+			}
+			await new Promise((r) => setTimeout(r, delayMs + Math.floor(Math.random() * 20)));
+			delayMs = Math.min(250, delayMs * 2);
+		}
+	}
+
+	try {
+		return await fn();
+	} finally {
+		rmSync(lockDir, { recursive: true, force: true });
+	}
+}
+
 /**
  * CredentialStore backed by ~/.pi-freehand/auth.json with read fallback to ~/.pi/agent/auth.json
  * so users already logged into Pi can run pi-freehand immediately.
- * If an OAuth token inherited from ~/.pi/agent/auth.json refreshes, we update that same backing
- * file atomically so single-use rotated refresh tokens stay valid for both tools.
+ * Cross-process lock via atomic lockdir ensures concurrent sessions never race on rotated OAuth tokens.
  */
 export class FileCredentialStore implements CredentialStore {
 	private primaryPath: string;
@@ -117,23 +155,35 @@ export class FileCredentialStore implements CredentialStore {
 		return this.enqueue(
 			providerId,
 			async () => {
-				const primary = this.readMap(this.primaryPath);
-				const fallback = this.readMap(this.fallbackPath);
-				const fromPrimary = Boolean(primary[providerId]);
-				const current = primary[providerId] ?? fallback[providerId];
-				const next = await fn(current);
-				options?.signal?.throwIfAborted();
-				if (next !== undefined) {
-					const useFallback = !fromPrimary && current?.type === "oauth" && next.type === "oauth" && existsSync(this.fallbackPath);
-					if (useFallback) {
-						fallback[providerId] = next;
-						writeJsonAtomic(this.fallbackPath, fallback, 0o600);
-					} else {
-						primary[providerId] = next;
-						writeJsonAtomic(this.primaryPath, primary, 0o600);
-					}
-				}
-				return next ?? current;
+				const prePrimary = this.readMap(this.primaryPath);
+				const preFallback = this.readMap(this.fallbackPath);
+				const lockTarget = !prePrimary[providerId] && preFallback[providerId]?.type === "oauth"
+					? this.fallbackPath
+					: this.primaryPath;
+				return withDirLock(
+					lockTarget,
+					async () => {
+						const primary = this.readMap(this.primaryPath);
+						const fallback = this.readMap(this.fallbackPath);
+						const fromPrimary = Boolean(primary[providerId]);
+						const current = primary[providerId] ?? fallback[providerId];
+						const next = await fn(current);
+						options?.signal?.throwIfAborted();
+						if (next !== undefined) {
+							const useFallback =
+								!fromPrimary && current?.type === "oauth" && next.type === "oauth" && existsSync(this.fallbackPath);
+							if (useFallback) {
+								fallback[providerId] = next;
+								writeJsonAtomic(this.fallbackPath, fallback, 0o600);
+							} else {
+								primary[providerId] = next;
+								writeJsonAtomic(this.primaryPath, primary, 0o600);
+							}
+						}
+						return next ?? current;
+					},
+					options?.signal,
+				);
 			},
 			options,
 		);
@@ -143,11 +193,17 @@ export class FileCredentialStore implements CredentialStore {
 		return this.enqueue(
 			providerId,
 			async () => {
-				const primary = this.readMap(this.primaryPath);
-				if (providerId in primary) {
-					delete primary[providerId];
-					writeJsonAtomic(this.primaryPath, primary, 0o600);
-				}
+				await withDirLock(
+					this.primaryPath,
+					async () => {
+						const primary = this.readMap(this.primaryPath);
+						if (providerId in primary) {
+							delete primary[providerId];
+							writeJsonAtomic(this.primaryPath, primary, 0o600);
+						}
+					},
+					options?.signal,
+				);
 			},
 			options,
 		);
@@ -190,7 +246,6 @@ export async function resolveModel(models: MutableModels, spec?: string): Promis
 			const exact = models.getModel(provider, id);
 			if (exact) return exact;
 		}
-		// Match bare model id (or openrouter-style org/model) among authenticated providers first, then all providers.
 		const availMatch = available.find((m) => m.id === target);
 		if (availMatch) return availMatch;
 		const anyMatch = models.getModels().find((m) => m.id === target);
@@ -213,8 +268,7 @@ export async function runLogin(models: MutableModels, providerArg?: string): Pro
 		let providerId = providerArg?.trim();
 		if (!providerId) {
 			console.log("Available providers (examples: openai-codex, anthropic, openai, google, openrouter):");
-			const names = providers.map((p) => p.id).join(", ");
-			console.log(`  ${names}`);
+			console.log(`  ${providers.map((p) => p.id).join(", ")}`);
 			providerId = (await rl.question("Provider id: ")).trim();
 		}
 		const provider = models.getProvider(providerId);

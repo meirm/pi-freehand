@@ -1,14 +1,15 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { ensureDir, freehandHome, readJsonSafe, writeJsonAtomic } from "./auth.ts";
 
 const MAX_SNAPSHOT_FILE_BYTES = 1024 * 1024;
+const SKIP_SCAN_DIRS = new Set([".git", "node_modules", ".venv", "venv", "__pycache__", "dist"]);
 const ALWAYS_EXCLUDE = [
 	".git/",
-	"node_modules/",
+	".venv",
 	".venv/",
 	"venv/",
 	"__pycache__/",
@@ -44,6 +45,60 @@ function cleanGitEnv(extra?: Record<string, string>): Record<string, string> {
 		if (v !== undefined && !k.startsWith("GIT_")) env[k] = v;
 	}
 	return { ...env, ...extra };
+}
+
+function resolveProjectGitObjects(workdir: string): string | null {
+	const dotGit = join(workdir, ".git");
+	if (!existsSync(dotGit)) return null;
+	try {
+		const st = statSync(dotGit);
+		if (st.isDirectory()) {
+			const obj = join(dotGit, "objects");
+			return existsSync(obj) ? obj : null;
+		}
+		if (st.isFile()) {
+			const content = readFileSync(dotGit, "utf-8").trim();
+			const m = /^gitdir:\s*(.+)$/.exec(content);
+			if (m) {
+				const wtGitDir = resolve(workdir, m[1]!.trim());
+				const commonDirFile = join(wtGitDir, "commondir");
+				const commonDir = existsSync(commonDirFile)
+					? resolve(wtGitDir, readFileSync(commonDirFile, "utf-8").trim())
+					: wtGitDir;
+				const obj = join(commonDir, "objects");
+				return existsSync(obj) ? obj : null;
+			}
+		}
+	} catch {
+		return null;
+	}
+	return null;
+}
+
+function findOversizedPaths(rootDir: string, relPrefix = "", out: string[] = []): string[] {
+	let entries: string[];
+	try {
+		entries = readdirSync(rootDir);
+	} catch {
+		return out;
+	}
+	for (const name of entries) {
+		if (SKIP_SCAN_DIRS.has(name)) continue;
+		const abs = join(rootDir, name);
+		const rel = relPrefix ? `${relPrefix}/${name}` : name;
+		try {
+			const st = lstatSync(abs);
+			if (st.isSymbolicLink()) continue;
+			if (st.isDirectory()) {
+				findOversizedPaths(abs, rel, out);
+			} else if (st.isFile() && st.size > MAX_SNAPSHOT_FILE_BYTES) {
+				out.push(`/${rel}`);
+			}
+		} catch {
+			// ignore vanished/unreadable files
+		}
+	}
+	return out;
 }
 
 export class Snapshots {
@@ -107,19 +162,31 @@ export class Snapshots {
 		if (existsSync(join(this.gitDir, "HEAD"))) return;
 		ensureDir(this.gitDir, 0o700);
 		this.git(["init", "-q"]);
-		const projectGitObjects = join(this.workdir, ".git", "objects");
-		if (existsSync(projectGitObjects)) {
+		const projectObjects = resolveProjectGitObjects(this.workdir);
+		if (projectObjects) {
 			const infoDir = join(this.gitDir, "objects", "info");
 			mkdirSync(infoDir, { recursive: true });
-			writeFileSync(join(infoDir, "alternates"), `${projectGitObjects}\n`, "utf-8");
+			writeFileSync(join(infoDir, "alternates"), `${projectObjects}\n`, "utf-8");
 		}
 		this.syncExcludes();
 	}
 
 	private syncExcludes(): void {
-		const excludePath = join(this.gitDir, "info", "exclude");
-		ensureDir(join(this.gitDir, "info"), 0o700);
-		const lines = [...ALWAYS_EXCLUDE];
+		const infoDir = join(this.gitDir, "info");
+		ensureDir(infoDir, 0o700);
+		const excludePath = join(infoDir, "exclude");
+		const oversizedPath = join(infoDir, "oversized-excludes");
+
+		const persistedOversized = existsSync(oversizedPath)
+			? readFileSync(oversizedPath, "utf-8").split("\n").filter(Boolean)
+			: [];
+		const currentOversized = findOversizedPaths(this.workdir);
+		const mergedOversized = Array.from(new Set([...persistedOversized, ...currentOversized]));
+		if (mergedOversized.length > 0) {
+			writeFileSync(oversizedPath, mergedOversized.join("\n") + "\n", "utf-8");
+		}
+
+		const lines = [...ALWAYS_EXCLUDE, ...mergedOversized];
 		const projIgnore = join(this.workdir, ".gitignore");
 		if (existsSync(projIgnore)) {
 			try {
@@ -134,25 +201,7 @@ export class Snapshots {
 	private stageWorkingTree(indexFile?: string): void {
 		const env = indexFile ? { GIT_INDEX_FILE: indexFile } : undefined;
 		this.syncExcludes();
-		// Stage tracked/untracked non-ignored files, then drop oversized blobs > 1 MiB.
 		this.git(["add", "-A"], false, env);
-		const listed = this.git(["ls-files", "-z"], false, env).stdout;
-		const oversized: string[] = [];
-		for (const rel of listed.split("\0")) {
-			if (!rel) continue;
-			try {
-				const st = statSync(join(this.workdir, rel));
-				if (st.isFile() && st.size > MAX_SNAPSHOT_FILE_BYTES) {
-					oversized.push(rel);
-				}
-			} catch {
-				// deleted/missing symlink ok
-			}
-		}
-		if (oversized.length > 0) {
-			this.git(["rm", "-q", "--cached", "--ignore-unmatch", "--", ...oversized], true, env);
-			appendFileSync(join(this.gitDir, "info", "exclude"), oversized.map((p) => `/${p}`).join("\n") + "\n", "utf-8");
-		}
 	}
 
 	entries(): SnapshotEntry[] {

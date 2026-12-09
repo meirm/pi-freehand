@@ -1,4 +1,4 @@
-import type { Api, Model, MutableModels, ThinkingLevel } from "@earendil-works/pi-ai";
+import type { Api, Model, MutableModels } from "@earendil-works/pi-ai";
 import {
 	CombinedAutocompleteProvider,
 	Container,
@@ -22,13 +22,13 @@ import { spawnSync } from "node:child_process";
 import { statSync } from "node:fs";
 import { resolve } from "node:path";
 import { createModelRuntime, loadGlobalConfig, resolveModel } from "./auth.ts";
-import { type BashBackend, createBashBackend, parseBackendSpec } from "./bash.ts";
+import { type BashBackend, createBashBackend, killAllTrackedProcesses, parseBackendSpec } from "./bash.ts";
+import { exportSessionHtml } from "./export.ts";
 import { formatMeterLine, runTurn } from "./loop.ts";
 import { Session } from "./session.ts";
 import { Snapshots } from "./snapshot.ts";
-import type { BackendSpec, SessionConfig } from "./types.ts";
+import type { BackendSpec, CacheRetentionMode, EffortLevel, SessionConfig } from "./types.ts";
 
-// Minimal ANSI palette helpers (respects terminal theme without external chalk dep).
 const ansi = {
 	reset: (s: string) => s,
 	bold: (s: string) => `\x1b[1m${s}\x1b[22m`,
@@ -75,17 +75,18 @@ const MD_THEME: MarkdownTheme = {
 	underline: (s) => ansi.underline(s),
 };
 
-const EFFORTS: ThinkingLevel[] = ["minimal", "low", "medium", "high", "xhigh", "max"];
+const EFFORTS: EffortLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 const SLASH_COMMANDS: SlashCommand[] = [
 	{ name: "help", description: "Show shortcuts and slash commands" },
 	{ name: "model", description: "Switch model (fuzzy picker or /model <provider/id>)" },
-	{ name: "effort", description: "Set reasoning effort (minimal|low|medium|high|xhigh|max)" },
+	{ name: "effort", description: "Set reasoning effort (off|minimal|low|medium|high|xhigh|max)" },
 	{ name: "diff", description: "Show shadow snapshot diff (/diff all for whole session)" },
 	{ name: "undo", description: "Restore files from shadow snapshot (/undo [steps])" },
 	{ name: "context", description: "Show context.json stats (/context edit to open $EDITOR)" },
 	{ name: "tree", description: "Inspect or switch journal branches" },
 	{ name: "fork", description: "Fork current session into a new session ID" },
+	{ name: "export", description: "Export current session to self-contained HTML" },
 	{ name: "resume", description: "Resume a previous session" },
 	{ name: "new", description: "Start a fresh session in the current directory" },
 	{ name: "backend", description: "Show or switch bash backend (local|seatbelt|worktree)" },
@@ -96,11 +97,23 @@ const SLASH_COMMANDS: SlashCommand[] = [
 export interface TuiOptions {
 	workdir: string;
 	model?: string;
-	effort?: ThinkingLevel;
+	effort?: EffortLevel;
 	backend?: string;
 	worktree?: boolean;
 	continueLatest?: boolean;
 	resumeId?: string;
+	sessionDir?: string;
+	sessionId?: string;
+	appendSystemPrompt?: string;
+	noSkills?: boolean;
+	noContextFiles?: boolean;
+	snapshots?: boolean;
+	bashTimeoutS?: number;
+	streamIdleTimeoutS?: number;
+	cacheRetention?: CacheRetentionMode;
+	readonlyPaths?: string[];
+	writablePaths?: string[];
+	denyReadPaths?: string[];
 }
 
 interface ToolBlock {
@@ -115,7 +128,6 @@ interface ToolBlock {
 
 export async function runTui(opts: TuiOptions): Promise<number> {
 	const models: MutableModels = createModelRuntime();
-	let model: Model<Api> = await resolveModel(models, opts.model);
 	const gcfg = loadGlobalConfig();
 	const baseWorkdir = resolve(opts.workdir);
 
@@ -124,28 +136,46 @@ export async function runTui(opts: TuiOptions): Promise<number> {
 		: opts.backend
 			? parseBackendSpec(opts.backend)
 			: gcfg.backend ?? { kind: "local" };
-
-	let session: Session;
-	if (opts.resumeId) {
-		session = Session.open(opts.resumeId);
-	} else if (opts.continueLatest) {
-		session = Session.findLatest(baseWorkdir) ?? Session.create(makeConfig(model, baseWorkdir, backendSpec, opts, gcfg));
-	} else {
-		session = Session.create(makeConfig(model, baseWorkdir, backendSpec, opts, gcfg));
+	if (backendSpec.kind === "seatbelt") {
+		backendSpec = {
+			...backendSpec,
+			...(opts.readonlyPaths?.length ? { readonlyPaths: opts.readonlyPaths } : {}),
+			...(opts.writablePaths?.length ? { writablePaths: opts.writablePaths } : {}),
+			...(opts.denyReadPaths?.length ? { denyReadPaths: opts.denyReadPaths } : {}),
+		};
 	}
+
+	const explicitModel = opts.model ? await resolveModel(models, opts.model) : undefined;
+	const fallbackModel = explicitModel ?? (await resolveModel(models));
+
+	let { session } = Session.openOrCreate(makeConfig(fallbackModel, baseWorkdir, backendSpec, opts, gcfg), {
+		sessionDir: opts.sessionDir,
+		sessionId: opts.sessionId,
+		continueLatest: opts.continueLatest,
+		resumeId: opts.resumeId,
+	});
+
+	let model: Model<Api> = explicitModel
+		? explicitModel
+		: await resolveModel(models, `${session.config.provider}/${session.config.model}`).catch(() => fallbackModel);
 
 	if (opts.model) {
 		session.config.provider = model.provider;
 		session.config.model = model.id;
-	} else {
-		model = await resolveModel(models, `${session.config.provider}/${session.config.model}`).catch(() => model);
 	}
 	if (opts.effort) session.config.reasoning = opts.effort;
+	if (opts.bashTimeoutS !== undefined) session.config.bashTimeoutS = opts.bashTimeoutS;
+	if (opts.streamIdleTimeoutS !== undefined) session.config.streamIdleTimeoutMs = opts.streamIdleTimeoutS * 1000;
+	if (opts.cacheRetention) session.config.cacheRetention = opts.cacheRetention;
+	if (opts.snapshots !== undefined) session.config.snapshots = opts.snapshots;
+	if (opts.appendSystemPrompt !== undefined) session.config.appendSystemPrompt = opts.appendSystemPrompt;
+	if (opts.noSkills !== undefined) session.config.noSkills = opts.noSkills;
+	if (opts.noContextFiles !== undefined) session.config.noContextFiles = opts.noContextFiles;
 	if (opts.worktree || opts.backend) session.config.backend = backendSpec;
 	session.saveConfig();
 
 	let backend: BashBackend = createBashBackend(session.config.backend, session.config.workdir, session.dir, session.id);
-	let snapshots = new Snapshots(session.dir, backend.workdir);
+	let snapshots = session.config.snapshots ? new Snapshots(session.dir, backend.workdir) : undefined;
 
 	const terminal = new ProcessTerminal();
 	const tui = new TuiMainScreen(terminal);
@@ -184,7 +214,7 @@ export async function runTui(opts: TuiOptions): Promise<number> {
 		);
 		const m = session.meta.metrics;
 		let diffCount = 0;
-		if (!snapshots.disabledReason) {
+		if (snapshots && !snapshots.disabledReason) {
 			try {
 				diffCount = snapshots.diff(false).filesChanged;
 			} catch {
@@ -223,7 +253,10 @@ export async function runTui(opts: TuiOptions): Promise<number> {
 		const lines = preview.split("\n");
 		const clipped = showExpandedTools ? lines.slice(-60) : lines.slice(-8);
 		const body = clipped.map((l) => `  ${ansi.gray(l)}`).join("\n");
-		const truncNote = lines.length > clipped.length ? `\n  ${ansi.dim(`… (${lines.length - clipped.length} earlier lines; Ctrl+O to toggle)`)}` : "";
+		const truncNote =
+			lines.length > clipped.length
+				? `\n  ${ansi.dim(`… (${lines.length - clipped.length} earlier lines; Ctrl+O to toggle)`)}`
+				: "";
 		return `${head}${truncNote}\n${body}`;
 	};
 
@@ -238,7 +271,10 @@ export async function runTui(opts: TuiOptions): Promise<number> {
 		const msgs = session.loadMessages(model);
 		for (const m of msgs) {
 			if (m.role === "user") {
-				const txt = typeof m.content === "string" ? m.content : m.content.map((p) => (p.type === "text" ? p.text : "[image]")).join(" ");
+				const txt =
+					typeof m.content === "string"
+						? m.content
+						: m.content.map((p) => (p.type === "text" ? p.text : "[image]")).join(" ");
 				chatLog.addChild(new Text(`\n${ansi.bold(ansi.green("you ›"))} ${txt.slice(0, 500)}`, 1, 0));
 			} else if (m.role === "assistant") {
 				const txt = m.content.filter((p) => p.type === "text").map((p) => p.text).join("");
@@ -299,14 +335,14 @@ export async function runTui(opts: TuiOptions): Promise<number> {
 
 		if (cmd === "status") {
 			const m = session.meta.metrics;
-			const entries = snapshots.disabledReason ? 0 : snapshots.entries().length;
+			const entries = snapshots && !snapshots.disabledReason ? snapshots.entries().length : 0;
 			const statusLines = [
 				`session: ${session.id} (${session.dir})`,
 				`model: ${model.provider}/${model.id} (reasoning=${session.config.reasoning})`,
 				`backend: ${backend.label}`,
 				`workdir: ${backend.workdir}`,
 				`meter: ${formatMeterLine(m, model.contextWindow)}`,
-				`snapshots: ${snapshots.disabledReason ?? `${entries} checkpoint(s)`}`,
+				`snapshots: ${!snapshots ? "disabled" : snapshots.disabledReason ?? `${entries} checkpoint(s)`}`,
 			];
 			appendInfo(statusLines.join("\n"), ansi.cyan);
 			return true;
@@ -329,10 +365,7 @@ export async function runTui(opts: TuiOptions): Promise<number> {
 				return true;
 			}
 			const avail = await models.getAvailable();
-			const filtered = arg
-				? avail.filter((m) => `${m.provider}/${m.id}`.toLowerCase().includes(arg.toLowerCase()))
-				: avail;
-			const items: SelectItem[] = filtered.slice(0, 150).map((m) => ({
+			const items: SelectItem[] = avail.slice(0, 150).map((m) => ({
 				value: `${m.provider}/${m.id}`,
 				label: `${m.provider}/${m.id}`,
 				description: `ctx ${Math.round((m.contextWindow || 0) / 1000)}k`,
@@ -351,8 +384,8 @@ export async function runTui(opts: TuiOptions): Promise<number> {
 		}
 
 		if (cmd === "effort") {
-			if (arg && EFFORTS.includes(arg as ThinkingLevel)) {
-				session.config.reasoning = arg as ThinkingLevel;
+			if (arg && EFFORTS.includes(arg as EffortLevel)) {
+				session.config.reasoning = arg as EffortLevel;
 				session.saveConfig();
 				appendInfo(`Reasoning effort set to ${arg}`, ansi.green);
 				updateHeaderAndFooter();
@@ -362,7 +395,7 @@ export async function runTui(opts: TuiOptions): Promise<number> {
 				"Select Reasoning Effort",
 				EFFORTS.map((e) => ({ value: e, label: e })),
 				(item) => {
-					session.config.reasoning = item.value as ThinkingLevel;
+					session.config.reasoning = item.value as EffortLevel;
 					session.saveConfig();
 					appendInfo(`Reasoning effort set to ${item.value}`, ansi.green);
 					updateHeaderAndFooter();
@@ -372,6 +405,10 @@ export async function runTui(opts: TuiOptions): Promise<number> {
 		}
 
 		if (cmd === "diff") {
+			if (!snapshots) {
+				appendInfo("Snapshots are disabled for this session.", ansi.yellow);
+				return true;
+			}
 			if (snapshots.disabledReason) {
 				appendInfo(snapshots.disabledReason, ansi.yellow);
 				return true;
@@ -387,6 +424,10 @@ export async function runTui(opts: TuiOptions): Promise<number> {
 		}
 
 		if (cmd === "undo") {
+			if (!snapshots) {
+				appendInfo("Snapshots are disabled for this session.", ansi.yellow);
+				return true;
+			}
 			if (snapshots.disabledReason) {
 				appendInfo(snapshots.disabledReason, ansi.yellow);
 				return true;
@@ -451,9 +492,15 @@ export async function runTui(opts: TuiOptions): Promise<number> {
 		if (cmd === "fork") {
 			const forked = session.fork(model);
 			session = forked;
-			snapshots = new Snapshots(session.dir, backend.workdir);
+			snapshots = session.config.snapshots ? new Snapshots(session.dir, backend.workdir) : undefined;
 			appendInfo(`Forked into new session ${session.id}`, ansi.green);
 			updateHeaderAndFooter();
+			return true;
+		}
+
+		if (cmd === "export") {
+			const dest = exportSessionHtml(session.dir, arg || undefined);
+			appendInfo(`Exported HTML transcript to ${dest}`, ansi.green);
 			return true;
 		}
 
@@ -461,7 +508,7 @@ export async function runTui(opts: TuiOptions): Promise<number> {
 			await backend.cleanup();
 			session = Session.create(makeConfig(model, baseWorkdir, session.config.backend, opts, gcfg));
 			backend = createBashBackend(session.config.backend, session.config.workdir, session.dir, session.id);
-			snapshots = new Snapshots(session.dir, backend.workdir);
+			snapshots = session.config.snapshots ? new Snapshots(session.dir, backend.workdir) : undefined;
 			chatLog.clear();
 			toolBlocks.length = 0;
 			appendInfo(`Started new session ${session.id}`, ansi.green);
@@ -481,7 +528,7 @@ export async function runTui(opts: TuiOptions): Promise<number> {
 				session = Session.open(item.value);
 				model = await resolveModel(models, `${session.config.provider}/${session.config.model}`).catch(() => model);
 				backend = createBashBackend(session.config.backend, session.config.workdir, session.dir, session.id);
-				snapshots = new Snapshots(session.dir, backend.workdir);
+				snapshots = session.config.snapshots ? new Snapshots(session.dir, backend.workdir) : undefined;
 				chatLog.clear();
 				toolBlocks.length = 0;
 				hydrateExistingMessages();
@@ -502,7 +549,7 @@ export async function runTui(opts: TuiOptions): Promise<number> {
 				session.config.backend = nextSpec;
 				session.saveConfig();
 				backend = createBashBackend(nextSpec, session.config.workdir, session.dir, session.id);
-				snapshots = new Snapshots(session.dir, backend.workdir);
+				snapshots = session.config.snapshots ? new Snapshots(session.dir, backend.workdir) : undefined;
 				appendInfo(`Switched backend to ${backend.label}`, ansi.green);
 				updateHeaderAndFooter();
 			} catch (err) {
@@ -614,6 +661,8 @@ export async function runTui(opts: TuiOptions): Promise<number> {
 						);
 					} else if (ev.type === "context_revert") {
 						appendInfo(`── context.json reverted: ${ev.reason} ──`, ansi.yellow);
+					} else if (ev.type === "retry") {
+						appendInfo(`── retry ${ev.attempt}/${ev.maxAttempts} (${ev.delayMs}ms): ${ev.reason} ──`, ansi.yellow);
 					} else if (ev.type === "meter") {
 						updateHeaderAndFooter();
 					} else if (ev.type === "error") {
@@ -643,6 +692,7 @@ export async function runTui(opts: TuiOptions): Promise<number> {
 
 	const shutdown = async (code = 0) => {
 		activeAbort?.abort();
+		killAllTrackedProcesses();
 		tui.stop();
 		await backend.cleanup();
 		resolveExit(code);
@@ -736,10 +786,16 @@ function makeConfig(
 		reasoning: opts.effort ?? gcfg.reasoning ?? "high",
 		workdir,
 		backend,
-		bashTimeoutS: gcfg.bashTimeoutS ?? 120,
+		bashTimeoutS: opts.bashTimeoutS ?? gcfg.bashTimeoutS ?? 120,
 		toolOutputMaxChars: gcfg.toolOutputMaxChars ?? 40_000,
 		maxTurns: gcfg.maxTurns ?? 1000,
 		maxCostUsd: gcfg.maxCostUsd ?? null,
 		statusLine: gcfg.statusLine ?? true,
+		snapshots: opts.snapshots ?? gcfg.snapshots ?? true,
+		streamIdleTimeoutMs: opts.streamIdleTimeoutS ? opts.streamIdleTimeoutS * 1000 : gcfg.streamIdleTimeoutMs ?? 300_000,
+		cacheRetention: opts.cacheRetention ?? gcfg.cacheRetention ?? "short",
+		appendSystemPrompt: opts.appendSystemPrompt,
+		noSkills: opts.noSkills,
+		noContextFiles: opts.noContextFiles,
 	};
 }
