@@ -288,6 +288,16 @@ export async function runTurn(opts: RunTurnOptions): Promise<RunTurnResult> {
 				},
 				{
 					...(reasoningOpt ? { reasoning: reasoningOpt } : {}),
+					...(session.config.serviceTier
+						? {
+								onPayload: (payload: unknown) => {
+									if (payload && typeof payload === "object" && !Array.isArray(payload)) {
+										(payload as Record<string, unknown>).service_tier = session.config.serviceTier;
+									}
+									return payload;
+								},
+							}
+						: {}),
 					signal: callAc.signal,
 					cacheRetention: session.config.cacheRetention,
 					sessionId: session.id,

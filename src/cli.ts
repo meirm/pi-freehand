@@ -31,6 +31,7 @@ Flags:
       --json-no-deltas               Omit token/tool streaming deltas in JSON mode
   -m, --model <provider/id>          Select model
   -e, --effort, --thinking <level>   off | minimal | low | medium | high | xhigh | max
+      --service-tier <tier>          Service tier (e.g. ultrafast | priority | flex | default)
   -b, --backend <spec>               local | seatbelt | worktree | docker:<c> | ssh:<host>
   -w, --worktree                     Run in an isolated git worktree
       --keep-worktree                Do not delete worktree on exit
@@ -59,6 +60,7 @@ Flags:
 interface ParsedFlags {
 	model?: string;
 	effort?: EffortLevel;
+	serviceTier?: string;
 	backend?: string;
 	worktree: boolean;
 	keepWorktree: boolean;
@@ -128,7 +130,8 @@ function parseCliArgs(argv: string[]): ParsedFlags {
 				throw new Error(`Invalid effort "${val}". Valid values: ${VALID_EFFORTS.join(", ")}`);
 			}
 			out.effort = val;
-		} else if (a === "-b" || a === "--backend") out.backend = argv[++i];
+		} else if (a === "--service-tier") out.serviceTier = argv[++i];
+		else if (a === "-b" || a === "--backend") out.backend = argv[++i];
 		else if (a === "-w" || a === "--worktree") out.worktree = true;
 		else if (a === "--keep-worktree") out.keepWorktree = true;
 		else if (a === "-c" || a === "--continue") out.continueLatest = true;
@@ -304,6 +307,7 @@ async function main(): Promise<number> {
 			workdir: flags.cwd,
 			model: flags.model,
 			effort: flags.effort,
+			serviceTier: flags.serviceTier,
 			backend: flags.backend,
 			worktree: flags.worktree,
 			keepWorktree: flags.keepWorktree,

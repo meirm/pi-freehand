@@ -11,6 +11,7 @@ export interface HeadlessOptions {
 	workdir: string;
 	model?: string;
 	effort?: EffortLevel;
+	serviceTier?: string;
 	backend?: string;
 	worktree?: boolean;
 	keepWorktree?: boolean;
@@ -81,6 +82,7 @@ export async function runHeadless(opts: HeadlessOptions): Promise<number> {
 		session.config.model = model.id;
 	}
 	if (opts.effort) session.config.reasoning = opts.effort;
+	if (opts.serviceTier !== undefined) session.config.serviceTier = opts.serviceTier;
 	if (opts.budgetUsd !== undefined) session.config.maxCostUsd = opts.budgetUsd;
 	if (opts.maxTurns !== undefined) session.config.maxTurns = opts.maxTurns;
 	if (opts.bashTimeoutS !== undefined) session.config.bashTimeoutS = opts.bashTimeoutS;
@@ -136,6 +138,7 @@ export async function runHeadless(opts: HeadlessOptions): Promise<number> {
 				provider: model.provider,
 				model: model.id,
 				reasoning: session.config.reasoning,
+				...(session.config.serviceTier ? { serviceTier: session.config.serviceTier } : {}),
 				backend: session.config.backend.kind,
 				resumed,
 			}),
@@ -250,6 +253,7 @@ function makeConfig(
 		snapshots: opts.snapshots ?? false,
 		streamIdleTimeoutMs: opts.streamIdleTimeoutS ? opts.streamIdleTimeoutS * 1000 : gcfg.streamIdleTimeoutMs ?? 300_000,
 		cacheRetention: opts.cacheRetention ?? gcfg.cacheRetention ?? "short",
+		serviceTier: opts.serviceTier ?? gcfg.serviceTier,
 		appendSystemPrompt: opts.appendSystemPrompt,
 		noSkills: opts.noSkills,
 		noContextFiles: opts.noContextFiles,

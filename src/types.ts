@@ -25,6 +25,7 @@ export interface SessionConfig {
 	streamIdleTimeoutMs: number;
 	cacheRetention: CacheRetentionMode;
 	appendSystemPrompt?: string;
+	serviceTier?: string;
 	noSkills?: boolean;
 	noContextFiles?: boolean;
 }
@@ -42,6 +43,7 @@ export interface GlobalConfig {
 	snapshots?: boolean;
 	streamIdleTimeoutMs?: number;
 	cacheRetention?: CacheRetentionMode;
+	serviceTier?: string;
 }
 
 export type CanonicalPart =
